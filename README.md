@@ -1,26 +1,28 @@
-# QCY MeloBuds N50 (HT12) — Documentação de Protocolo e Biblioteca de Leitura/Controle
+# QCY MeloBuds N50 (HT12) · Protocolo Bluetooth em C# e .NET 8
 
-Documentação técnica **verificada em hardware real** (`Vendor ID 0x477A`, firmware `V_0.5.2.1`) e implementação *clean-room* em C# (.NET 8, licença **MIT**) explicando **como os dados do QCY MeloBuds N50 são lidos e como enviar comandos seguros** sem depender do aplicativo oficial Android.
+**Quanto de bateria resta em cada fone e no estojo?** O MeloBuds N50 anuncia esses três valores por Bluetooth Low Energy (BLE). Esta biblioteca interpreta o anúncio sem abrir uma conexão com os fones. Para consultar o firmware ou ler os ajustes de cancelamento de ruído, a ferramenta de linha de comando usa uma conexão Bluetooth clássica no Windows.
 
-> **Escopo deste repositório:** apenas a especificação do protocolo, os parsers/builders puros em `src/QcyN50.Protocol`, a suíte de 48 testes unitários (incluindo capturas reais de hardware) e a ferramenta CLI `tools/N50.Probe` para leitura e validação no Windows. Nenhum app de interface ou widget é incluído aqui.
+[Especificação do protocolo](docs/PROTOCOLO_N50.md) · [Biblioteca](src/QcyN50.Protocol) · [Testes](tests/QcyN50.Protocol.Tests) · [Ferramenta para Windows](tools/N50.Probe)
 
----
+**O que foi verificado.** Os testes em hardware usaram um N50 com `Vendor ID 0x477A` e firmware `V_0.5.2.1`. O comportamento pode variar em outras versões. O repositório inclui a implementação independente (*clean-room*), 48 testes unitários e o utilitário `N50.Probe`. A biblioteca também reconhece o identificador `0x477C`. Não há aplicativo gráfico ou widget neste repositório.
 
 ## Como os dados do MeloBuds N50 são lidos (Visão Rápida)
 
-O QCY MeloBuds N50 usa chipset **JieLi** (`Vendor ID 0x477A` ou `0x477C`, caminho `isJLDevice == true` / `isNewJLDevice == false`) e expõe dados por **dois canais complementares**:
+Para acompanhar só a bateria, basta ler os anúncios BLE. Para trocar mensagens com o chipset **JieLi**, há duas opções de transporte. A tabela compara o que cada caminho permite observar e o que aconteceu no Windows durante os testes.
 
 | Canal | Endereço / UUID | O que lê / faz | Descoberta prática no Windows |
 |---|---|---|---|
-| **1. BLE Advertising Passivo (`0x521C`)** | Anúncio `QCY MeloBuds N50-APP`, Company ID `0x521C` (24 bytes) | **Bateria L / R / Estojo + status de carga** + `Vendor ID` + `ClassMac` — **sem abrir conexão** | Funciona mesmo sem conectar GATT/RFCOMM; ideal para monitorar bateria em segundo plano. |
-| **2. Classic Bluetooth RFCOMM SPP *(Primário no Windows)*** | MAC Clássico (`QCY MeloBuds N50`), UUID `00001101-0000-1000-8000-00805F9B34FB` | **Protocolo JieLi RCSP completo** (`FE DC BA … EF`): firmware, bateria, ANC (5 cenas + transparência + normal), modo jogo, sono, multiponto, balanço, auto-off, volume de avisos, toques e EQ paramétrico v2 | Conecta em **~250 ms** sobre o pareamento A2DP existente, com **RTT de 3–25 ms**, sem limite de 23 B de MTU (`SendMtu=272`, `RecvMtu=540`). |
-| **3. BLE GATT `0000A002` *(Secundário)*** | Service `0000A002-0000-1000-8000-00805F9B34FB`<br>Write `00000001` (`WriteWithoutResponse`)<br>Notify `00000002` (`Notify`) | Mesmo protocolo JieLi RCSP | No Windows, se `QCY MeloBuds N50-APP` estiver pareado (`Paired=True`), o link LE cai em ~175 ms por conflito de bonding; por isso **RFCOMM SPP `00001101` é o transporte recomendado no PC**. |
+| **1. Anúncio BLE passivo (`0x521C`)** | Anúncio `QCY MeloBuds N50-APP`, Company ID `0x521C` (20 a 24 bytes) | **Bateria L / R / Estojo + status de carga** + `Vendor ID` + `ClassMac` — **sem abrir conexão** | A leitura em segundo plano dispensa conexão GATT ou RFCOMM. |
+| **2. Bluetooth clássico via RFCOMM SPP** | MAC Clássico (`QCY MeloBuds N50`), UUID `00001101-0000-1000-8000-00805F9B34FB` | **Protocolo JieLi RCSP completo** (`FE DC BA … EF`): firmware, bateria, ANC (5 cenas + transparência + normal), modo jogo, sono, multiponto, balanço, auto-off, volume de avisos, toques e EQ paramétrico v2 | Conecta em **~250 ms** sobre o pareamento A2DP existente, com **RTT de 3–25 ms**, sem limite de 23 B de MTU (`SendMtu=272`, `RecvMtu=540`). |
+| **3. BLE GATT `0000A002`** | Service `0000A002-0000-1000-8000-00805F9B34FB`<br>Write `00000001` (`WriteWithoutResponse`)<br>Notify `00000002` (`Notify`) | Mesmo protocolo JieLi RCSP | No Windows, se `QCY MeloBuds N50-APP` estiver pareado (`Paired=True`), o link LE cai em ~175 ms por conflito de bonding; por isso **RFCOMM SPP `00001101` é o transporte recomendado no PC**. |
 
 ---
 
 ## 1. Leitura de Bateria sem Conectar (BLE Manufacturer Data `0x521C`)
 
-Pacote de **20 a 24 bytes** anunciado no *Manufacturer Specific Data* com Company ID `0x521C` (`21020`):
+O [leitor de anúncios](src/QcyN50.Protocol/QcyAdvertisement.cs) interpreta o bloco de **20 a 24 bytes** em *Manufacturer Specific Data*, identificado por `0x521C` (`21020`).
+
+Por exemplo, se o byte do fone esquerdo for `0xD0`, o bit mais alto indica que ele está carregando. Os sete bits restantes formam `0x50`, ou **80%**. Quando o valor está fora da faixa de 1 a 100, a biblioteca devolve `null` para o percentual. Quem exibe o resultado deve tratar esse caso como uma leitura indisponível.
 
 | Offset | Campo | Decodificação |
 |---|---|---|
@@ -122,6 +124,8 @@ dotnet test tests/QcyN50.Protocol.Tests/QcyN50.Protocol.Tests.csproj -c Release
 ```
 
 ### Usar o CLI `N50.Probe` no Windows (somente leitura e testes reversíveis)
+
+Para conferir a bateria, basta o primeiro comando. As etapas 2 e 3 consultam o dispositivo. A etapa 4 é opcional e **altera o modo de cancelamento de ruído**. Antes de usá-la, anote o modo atual para poder restaurá-lo.
 
 ```powershell
 # 1. Ler bateria passivamente via BLE Advertising 0x521C (sem conectar) e listar pareados
